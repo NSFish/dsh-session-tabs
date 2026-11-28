@@ -20,7 +20,7 @@ function load(extra={}){
   return {registration,plugin:registration.factory(id=>{assert.equal(id,'react');return {createElement(){},useState(){return [0,()=>{}];},useEffect(){}};}),sandbox,window};
 }
 function fixture(opts={}){
-  const {plugin}=load();
+  const {plugin,window:win}=load();
   const list=new Observable({phase:opts.phase||'ready',ids:['a','b','c'],byId:{a:{id:'a',displayTitle:'A',blank:false,running:false,retainedBy:{mainView:1}},b:{id:'b',displayTitle:'B',blank:false,running:false,retainedBy:{}},c:{id:'c',displayTitle:'C',blank:false,running:false,retainedBy:{}}}});
   const status=new Observable(new Map()),workspaces=new Observable({items:[],archivedSessionIds:[]}),panel=new Observable({activePanelId:null});
   const calls=[],refs=[],values=new Map();if(opts.raw)values.set(plugin.storageKey,opts.raw);
@@ -35,9 +35,9 @@ function fixture(opts={}){
     startSession(){calls.push(['new']);if(opts.noCreate)return;const id='new'+calls.length;list.value.byId[id]={id,displayTitle:'new',blank:true,retainedBy:{}};services.uiWorkspace.openSession(id);}
   }};
   // The service guard rejects undeclared injection, unlike a permissive plain ctx.
-  const ctx=new Proxy({}, {get(_,key){assert.ok(plugin.inject.includes(key),'undeclared service '+String(key));return services[key];}});
+  const ctx=new Proxy({}, {get(_,key){if(key==='get')return name=>services[name];assert.ok(plugin.inject.includes(key),'undeclared service '+String(key));return services[key];}});
   const controller=plugin.createController(ctx,{storage,lang:()=>opts.lang||'en'});
-  return {plugin,ctx,services,controller,list,status,workspaces,panel,calls,refs,storage,values};
+  return {plugin,ctx,services,controller,list,status,workspaces,panel,calls,refs,storage,values,window:win};
 }
 test('published module shape, lazy import, declared services and metadata',()=>{
   const r=load();assert.equal(r.registration.id,pkg.name);assert.equal(typeof r.plugin.apply,'function');assert.equal(r.plugin.default,undefined);assert.deepEqual(Object.keys(r.window),['__ModuleLoader__']);
@@ -87,16 +87,90 @@ test('close active selects a neighbour; final close creates a blank without read
   const f=fixture();f.controller.open('b');f.controller.close('b');assert.equal(f.controller.snapshot().active,'a');
   f.controller.close('a');assert.ok(f.controller.snapshot().active.startsWith('new'));assert.equal(f.controller.snapshot().ids.includes('a'),false);f.controller.dispose();
 });
+test('closing the last blank tab leaves a blank tab instead of an empty strip',()=>{
+  const f=fixture();f.list.value.byId.a.blank=true;f.controller.close('a');
+  const s=f.controller.snapshot();assert.equal(s.ids.length,1);assert.equal(s.ids[0],s.active);
+  assert.equal(s.ids.includes('a'),false);assert.equal(f.list.value.byId[s.active].blank,true);f.controller.dispose();
+});
+test('closing the final tab on desktop asks the host to close the window',()=>{
+  const f=fixture();let closed=0;
+  f.services.shortcuts={closeWindow(){closed++;return Promise.resolve();}};
+  f.window.dshDesktop={keyboard:{}};
+  f.controller.close('a');
+  assert.equal(closed,1);
+  assert.equal(f.calls.some(c=>c[0]==='new'),false,'no replacement blank when the window closes');
+  f.controller.dispose();
+});
+test('closing the last blank tab still works when the host reuses the same blank session',()=>{
+  const f=fixture();f.list.value.byId.a.blank=true;
+  f.services.uiWorkspace.startSession=()=>f.services.uiWorkspace.openSession('a');
+  f.controller.close('a');
+  assert.deepEqual(plain(f.controller.snapshot().ids),['a']);assert.equal(f.controller.snapshot().active,'a');
+  f.controller.dispose();
+});
 test('new command reopens a closed blank even when native startSession reuses it',()=>{
   // The reused blank becomes the main view, so it earns its tab back immediately: `+` must
   // visibly do something, not silently leave the strip unchanged.
-  const f=fixture();f.list.value.byId.a.blank=true;f.controller.close('a');assert.equal(f.controller.snapshot().ids.length,0);
-  f.services.uiWorkspace.startSession=()=>{};f.controller.newSession();assert.deepEqual(plain(f.controller.snapshot().ids),['a']);assert.equal(f.controller.snapshot().active,'a');f.controller.dispose();
+  const f=fixture();f.list.value.byId.a.blank=true;
+  // Closing the last tab now asks the host for a fresh blank, so suppress it here to exercise
+  // the `+`-reuses-the-blank path on its own.
+  f.services.uiWorkspace.startSession=()=>{};
+  f.controller.close('a');assert.deepEqual(plain(f.controller.snapshot().ids),['a'],'a reused blank keeps its tab');
+  f.controller.newSession();assert.deepEqual(plain(f.controller.snapshot().ids),['a']);assert.equal(f.controller.snapshot().active,'a');f.controller.dispose();
+});
+test('+ twice creates two separate blank tabs, like repeated Ctrl+T',async()=>{
+  const f=fixture();
+  f.workspaces.value.items=[{workspaceId:'ws',path:'/x',sessionIds:['a']}];
+  let created=0;
+  f.services.sessions.create=async({workspaceId})=>{
+    assert.equal(workspaceId,'ws');
+    const id='fresh'+(++created);
+    f.list.value.byId[id]={id,blank:true,displayTitle:'',retainedBy:{}};
+    f.workspaces.value.items=[{workspaceId:'ws',path:'/x',sessionIds:[id]}];
+    f.list.emit();return id;
+  };
+  const tick=()=>new Promise(r=>setTimeout(r,0));
+  f.controller.newSession();await tick();
+  assert.equal(f.controller.snapshot().active,'fresh1');
+  f.controller.newSession();await tick();
+  const s=f.controller.snapshot();
+  assert.deepEqual(plain(s.ids),['a','fresh1','fresh2']);
+  assert.equal(s.active,'fresh2');assert.equal(created,2,'two real sessions, not one reused draft');
+  f.controller.dispose();
 });
 test('reopen and reorder preserve identity and active selection',()=>{
   const f=fixture();f.controller.open('b');f.controller.open('c');f.controller.reorder('c','a');assert.deepEqual(plain(f.controller.snapshot().ids),['c','a','b']);
   f.controller.move('c',1);assert.deepEqual(plain(f.controller.snapshot().ids),['a','c','b']);assert.equal(f.controller.move('a',-1),false);
   f.controller.close('a');f.controller.reopen();assert.ok(f.controller.snapshot().ids.includes('a'));f.controller.dispose();
+});
+test('undo-close restores the newest tab first, back into its original slot',()=>{
+  const f=fixture();f.controller.open('b');f.controller.open('c');
+  f.controller.close('b');assert.deepEqual(plain(f.controller.snapshot().ids),['a','c']);
+  f.controller.close('c');assert.deepEqual(plain(f.controller.snapshot().ids),['a']);
+  f.controller.reopen();assert.deepEqual(plain(f.controller.snapshot().ids),['a','c']);
+  assert.equal(f.controller.snapshot().active,'c','a reopened tab becomes active');
+  f.controller.reopen();assert.deepEqual(plain(f.controller.snapshot().ids),['a','b','c']);
+  assert.equal(f.controller.snapshot().active,'b');f.controller.dispose();
+});
+test('undo-close keeps a tab at its leftmost slot, skips deleted tabs and manual reopens',()=>{
+  const f=fixture();f.controller.open('b');f.controller.open('c');
+  f.controller.close('a');f.controller.close('b');assert.deepEqual(plain(f.controller.snapshot().ids),['c']);
+  f.controller.reopen();assert.deepEqual(plain(f.controller.snapshot().ids),['b','c']);
+  f.controller.reopen();assert.deepEqual(plain(f.controller.snapshot().ids),['a','b','c']);
+  assert.equal(f.controller.reopen(),false,'the stack is empty after a full undo');
+  f.controller.close('b');f.controller.open('b');assert.equal(f.controller.reopen(),false,'a tab reopened by hand is no longer undoable');
+  f.controller.close('a');delete f.list.value.byId.a;assert.equal(f.controller.reopen(),false,'a deleted session must not come back as a phantom tab');
+  assert.deepEqual(plain(f.controller.snapshot().ids),['c','b']);f.controller.dispose();
+});
+test('a failed undo leaves the tab in the recently closed stack',()=>{
+  const f=fixture();f.controller.open('b');f.controller.close('b');
+  const open=f.services.uiWorkspace.openSession;
+  f.services.uiWorkspace.openSession=()=>{throw new Error('nope');};
+  assert.equal(f.controller.reopen(),false);
+  assert.deepEqual(plain(f.controller.snapshot().ids),['a']);
+  f.services.uiWorkspace.openSession=open;
+  assert.equal(f.controller.reopen(),true);
+  assert.deepEqual(plain(f.controller.snapshot().ids),['a','b']);f.controller.dispose();
 });
 test('deleting the session on screen starts a fresh blank instead of pointing at the ghost',()=>{
   // Deleting the current session makes the host clear the main view (`clearMain`), so nothing
@@ -142,7 +216,10 @@ test('dispose releases each reference once and removes every observable subscrip
 });
 test('implementation forbids client cloning, sidebar replacement, global keys and unscoped CSS',()=>{
   assert.doesNotMatch(source,/createElement\(['"]iframe|<iframe|window\.open\(|sidebarRight\.|name:\s*['"](?:rightbar|sidebar|root|main)['"]/);
-  assert.doesNotMatch(source,/(?:document|window)\.addEventListener\(['"]keydown/);assert.match(source,/e\.isComposing\|\|e\.keyCode===229/);
+  // No global keydown except the one deliberate Cmd/Ctrl+W close, which must keep the IME guard.
+  assert.doesNotMatch(source,/window\.addEventListener\(['"]keydown/);
+  assert.match(source,/document\.addEventListener\(['"]keydown['"],onGlobalShortcut,true\)/);
+  assert.match(source,/e\.isComposing\|\|e\.keyCode===229/);
   const {plugin}=load();assert.doesNotMatch(plugin.CSS,/[A-Za-z0-9_]{6,}_(?:root|header|frame)/);assert.match(plugin.CSS,/-webkit-app-region:no-drag/);
 });
 function mounted(setup,opts){const f=fixture(opts);f.controller.dispose();const dom=domFixture();
@@ -175,7 +252,44 @@ test('own mutations do not schedule an observer-render loop, and keyboard events
   f.dom.observers[0].fn([{target:host}]);assert.equal(f.dom.timers.size,0);
   f.dom.observers[0].fn([{target:f.dom.native}]);assert.equal(f.dom.timers.size,0,'streaming chat mutations should not remount the strip');
   const before=f.calls.length;host.dispatch('keydown',{target:button,key:'ArrowRight',isComposing:true,preventDefault(){throw Error('IME must not be captured');}});assert.equal(f.calls.length,before);
-  assert.equal(f.dom.doc.listeners.has('keydown'),false);f.ctx.dispose();
+  assert.equal(f.dom.doc.listeners.has('keydown'),true,'the global close shortcut is installed');
+  f.ctx.dispose();assert.equal(f.dom.doc.listeners.get('keydown').size,0,'and removed on dispose');
+});
+test('middle click closes a tab like Chrome, and its listener is removed on dispose',()=>{
+  const f=mounted(),host=f.dom.center.firstChild;
+  f.controller.open('b');f.controller.open('c');f.dom.flush();
+  const cell=[...host.querySelectorAll('[data-dsst-tab]')].find(e=>e.getAttribute('data-dsst-tab')==='b');
+  host.dispatch('auxclick',{target:cell,button:1,preventDefault(){}});f.dom.flush();
+  assert.deepEqual(plain(f.window.__dshSessionTabs.snapshot().ids),['a','c']);
+  f.ctx.dispose();assert.equal(host.listeners.get('auxclick')?.size||0,0);
+});
+test('global Cmd/Ctrl+T, W and Shift+T behave like browser tab keys, with IME and native guards',()=>{
+  const f=mounted(),dom=f.dom;
+  f.controller.open('b');
+  let prevented=false;
+  dom.dispatch(dom.doc,'keydown',{key:'w',metaKey:true,preventDefault(){prevented=true;}});
+  assert.equal(prevented,true);
+  assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes('b'),false,'Cmd+W closed the active tab');
+  const before=f.window.__dshSessionTabs.snapshot();
+  dom.dispatch(dom.doc,'keydown',{key:'t',metaKey:true});
+  const opened=f.window.__dshSessionTabs.snapshot();
+  assert.equal(opened.ids.length,before.ids.length+1,'Cmd+T opens a fresh session tab');
+  const fresh=opened.active;
+  dom.dispatch(dom.doc,'keydown',{key:'t',metaKey:true,altKey:true});
+  assert.equal(f.window.__dshSessionTabs.snapshot().ids.length,opened.ids.length,'Cmd+Alt+T stays with DSH on web');
+  dom.dispatch(dom.doc,'keydown',{key:'w',metaKey:true});
+  assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes(fresh),false,'Cmd+W closed the new tab');
+  dom.dispatch(dom.doc,'keydown',{key:'T',metaKey:true,shiftKey:true});
+  assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes(fresh),true,'Cmd+Shift+T reopened it');
+  f.controller.open('c');
+  dom.dispatch(dom.doc,'keydown',{key:'w',ctrlKey:true,isComposing:true});
+  assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes('c'),true,'IME composition is untouched');
+  dom.dispatch(dom.doc,'keydown',{key:'w',metaKey:true,altKey:true});
+  assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes('c'),true,'Cmd+Alt+W stays with DSH on web');
+  f.window.__dshSessionTabs.enable(false);
+  dom.dispatch(dom.doc,'keydown',{key:'w',metaKey:true});
+  assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes('c'),true,'native mode keeps the host shortcut');
+  f.ctx.dispose();
 });
 test('conversation remount re-marks the flex body synchronously, before the coalesced refresh',()=>{
   const f=mounted(),dom=f.dom,conv=dom.main.firstChild;
@@ -225,14 +339,15 @@ test('removing options keeps native fallback and strip-local reopen, with IME gu
   assert.equal(host.querySelector('[data-dsst-action="menu"]'),null);assert.equal(f.ctx.registrations[0].meta.id,'dsh-session-tabs:mode');
   host.dispatch('click',{target:plus});const blank=f.window.__dshSessionTabs.snapshot().active;
   assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes(blank),true,'`+` must earn a tab while the blank is on screen');
-  // Close a real tab, then confirm the strip still owns the reopen shortcut for it.
+  // Close a real tab, then confirm the global reopen shortcut still restores it, even with focus
+  // on a strip button.
   const real=f.window.__dshSessionTabs.snapshot().ids[0];
   host.dispatch('click',{target:host.querySelectorAll('[data-dsst-action="close"]').find(b=>b.getAttribute('data-dsst-id')===real)});
   assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes(real),false);
-  host.dispatch('keydown',{target:plus,key:'T',metaKey:true,shiftKey:true,isComposing:true,preventDefault(){throw Error('IME must not be captured');}});
+  f.dom.dispatch(plus,'keydown',{key:'T',metaKey:true,shiftKey:true,isComposing:true,preventDefault(){throw Error('IME must not be captured');}});
   assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes(real),false);
-  host.dispatch('keydown',{target:plus,key:'T',metaKey:true,shiftKey:true,preventDefault(){}});
-  assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes(real),true);assert.equal(f.dom.doc.listeners.has('keydown'),false);
+  f.dom.dispatch(plus,'keydown',{key:'T',metaKey:true,shiftKey:true,preventDefault(){}});
+  assert.equal(f.window.__dshSessionTabs.snapshot().ids.includes(real),true);assert.equal(f.dom.doc.listeners.has('keydown'),true);
   const list=host.querySelector('[role="tablist"]');f.ctx.dispose();assert.equal(list.listeners.get('scroll').size,0);
 });
 test('the host New Session button in the chrome seat is suppressed, its sidebar toggle is kept',()=>{
@@ -493,30 +608,31 @@ test('native panel sources ignore hidden retained session headers',()=>{
   });
   const host=f.dom.center.firstChild;host.dispatch('click',{target:host.querySelector('[data-dsst-action="right"]')});assert.equal(right,1);assert.equal(wrong,0);f.ctx.dispose();
 });
-test('`+` earns a tab at once, and an unused blank is retired on the next switch',()=>{
+test('`+` earns a tab at once and keeps it after switching away, like Chrome',()=>{
   const f=fixture({raw:'{"version":1,"enabled":true,"ids":["a","b"],"active":"a"}'});
   // `+` navigates to a blank session: it is on screen, so the tab appears in the same sync.
   f.services.uiWorkspace.startSession();f.controller.sync();
   const blank=f.controller.snapshot().active;assert.equal(f.controller.snapshot().ids.includes(blank),true,'`+` must produce a tab');
   assert.equal(f.list.value.byId[blank].blank,true);
-  // Abandoning it (navigating elsewhere) retires the unused blank, and no later sync revives it.
-  f.controller.open('b');assert.deepEqual(plain(f.controller.snapshot().ids),['a','b']);
+  // Switching away does NOT retire it: a New Tab stays in a Chrome tab strip untouched.
+  f.controller.open('b');assert.deepEqual(plain(f.controller.snapshot().ids),['a','b',blank]);
+  f.controller.open('a');f.list.emit();
+  assert.deepEqual(plain(f.controller.snapshot().ids),['a','b',blank],'later syncs must not retire it either');
   delete f.list.value.byId[blank];f.list.emit();
-  assert.equal(f.controller.snapshot().ids.includes(blank),false);
-  // A blank that produced work keeps its tab even after the reader moves away.
-  f.list.value.byId.a.blank=true;f.status.value.set('a',{running:true});f.status.emit();
-  assert.equal(f.controller.snapshot().ids.includes('a'),true,'work in progress must keep its tab');
+  assert.equal(f.controller.snapshot().ids.includes(blank),false,'only host removal retires a blank tab');
   f.controller.dispose();
 });
-test('blank-session retain never loops: one retain per sync, none for the on-screen blank',()=>{
-  const f=fixture();let retains=0;const count=id=>{retains++;return f.services.sessions.retain.bind(null)(id,{source:'dsh-session-tabs'});};
-  f.services.sessions.retain=(id,options)=>{retains++;const row=f.list.value.byId[id];row.retainedBy[options.source]=1;const r={id,released:false,ready:Promise.resolve(),release(){r.released=true;delete row.retainedBy[options.source];f.list.emit();}};return r;};
+test('blank-session retain never loops, on screen or after a switch',()=>{
+  const f=fixture();let retains=0,releases=0;
+  f.services.sessions.retain=(id,options)=>{retains++;const row=f.list.value.byId[id];row.retainedBy[options.source]=1;const r={id,released:false,ready:Promise.resolve(),release(){if(!r.released){r.released=true;releases++;}delete row.retainedBy[options.source];f.list.emit();}};return r;};
   f.services.uiWorkspace.startSession();f.controller.sync();
   const blank=f.controller.snapshot().active;assert.equal(f.list.value.byId[blank].blank,true);
+  f.controller.open('a');
   // Several unrelated notifications must not churn a retain/release cycle for the blank session.
   const before=retains;for(let i=0;i<5;i++)f.list.emit();
   assert.equal(retains-before<=1,true,'a retained blank must not be re-retained on every notification');
-  assert.equal(f.controller.snapshot().ids.includes(blank),true,'the on-screen blank keeps its tab');
+  assert.equal(releases,0,'an off-screen blank keeps its keepalive ref');
+  assert.equal(f.controller.snapshot().ids.includes(blank),true,'an off-screen blank keeps its tab');
   f.controller.dispose();
 });
 test('pointer drag reorders live and a travelled press never selects',()=>{
