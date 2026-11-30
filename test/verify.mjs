@@ -87,10 +87,10 @@ test('close active selects a neighbour; final close creates a blank without read
   const f=fixture();f.controller.open('b');f.controller.close('b');assert.equal(f.controller.snapshot().active,'a');
   f.controller.close('a');assert.ok(f.controller.snapshot().active.startsWith('new'));assert.equal(f.controller.snapshot().ids.includes('a'),false);f.controller.dispose();
 });
-test('closing the last blank tab leaves a blank tab instead of an empty strip',()=>{
+test('closing the last blank tab leaves an empty strip; the host draft earns no tab',()=>{
   const f=fixture();f.list.value.byId.a.blank=true;f.controller.close('a');
-  const s=f.controller.snapshot();assert.equal(s.ids.length,1);assert.equal(s.ids[0],s.active);
-  assert.equal(s.ids.includes('a'),false);assert.equal(f.list.value.byId[s.active].blank,true);f.controller.dispose();
+  const s=f.controller.snapshot();assert.equal(s.ids.length,0,'a host-made blank draft must not appear as a tab');
+  assert.equal(s.ids.includes('a'),false);f.controller.dispose();
 });
 test('closing the final tab on desktop asks the host to close the window',()=>{
   const f=fixture();let closed=0;
@@ -172,21 +172,18 @@ test('a failed undo leaves the tab in the recently closed stack',()=>{
   assert.equal(f.controller.reopen(),true);
   assert.deepEqual(plain(f.controller.snapshot().ids),['a','b']);f.controller.dispose();
 });
-test('deleting the session on screen starts a fresh blank instead of pointing at the ghost',()=>{
+test('deleting the session on screen forgets the ghost and never mints a blank',()=>{
   // Deleting the current session makes the host clear the main view (`clearMain`), so nothing
   // holds `mainView` any more and `current(list)` returns null while the host still renders an
-  // empty 新会话 page. That page is not a session, so no tab could point at it; the strip asks
-  // for a real blank, which both selects itself and matches what the host is showing.
+  // empty 新会话 page. The host owns that draft; the strip must not manufacture a session for it —
+  // doing so used to fire on any transient miss during a projection refresh, not just a real delete.
   const f=fixture({raw:'{"version":1,"ids":["a","b","c"],"active":"a"}'});
   delete f.list.value.byId.a;f.list.emit();
-  assert.equal(f.calls.some(c=>c[0]==='new'),true,'the sessionless page must be replaced by a real blank');
-  const blank=f.controller.snapshot().active;
-  assert.notEqual(blank,'a','a deleted session must not stay selected');
-  assert.equal(f.list.value.byId[blank].blank,true);
-  assert.equal(f.controller.snapshot().ids.includes(blank),true,'the fresh blank earns its tab');
-  assert.deepEqual(plain(f.controller.snapshot().ids).filter(id=>!id.startsWith('new')),['b','c']);
-  // One blank per deletion, not a cascade: the synchronous list publish re-enters sync.
-  assert.equal(f.calls.filter(c=>c[0]==='new').length,1,'a re-entrant sync must not ask for another blank');
+  assert.equal(f.calls.some(c=>c[0]==='new'),false,'no blank session may be created');
+  assert.equal(f.controller.snapshot().active,null,'a deleted session must not stay selected');
+  assert.deepEqual(plain(f.controller.snapshot().ids),['b','c'],'only the remaining tabs survive');
+  // One ghost is forgotten once, even though the synchronous list publish re-enters sync.
+  assert.equal(f.calls.filter(c=>c[0]==='new').length,0);
   f.controller.dispose();
 });
 test('archived session is not navigated; host deletion and archive prune tabs',()=>{
@@ -611,7 +608,7 @@ test('native panel sources ignore hidden retained session headers',()=>{
 test('`+` earns a tab at once and keeps it after switching away, like Chrome',()=>{
   const f=fixture({raw:'{"version":1,"enabled":true,"ids":["a","b"],"active":"a"}'});
   // `+` navigates to a blank session: it is on screen, so the tab appears in the same sync.
-  f.services.uiWorkspace.startSession();f.controller.sync();
+  f.controller.newSession();
   const blank=f.controller.snapshot().active;assert.equal(f.controller.snapshot().ids.includes(blank),true,'`+` must produce a tab');
   assert.equal(f.list.value.byId[blank].blank,true);
   // Switching away does NOT retire it: a New Tab stays in a Chrome tab strip untouched.
@@ -625,7 +622,7 @@ test('`+` earns a tab at once and keeps it after switching away, like Chrome',()
 test('blank-session retain never loops, on screen or after a switch',()=>{
   const f=fixture();let retains=0,releases=0;
   f.services.sessions.retain=(id,options)=>{retains++;const row=f.list.value.byId[id];row.retainedBy[options.source]=1;const r={id,released:false,ready:Promise.resolve(),release(){if(!r.released){r.released=true;releases++;}delete row.retainedBy[options.source];f.list.emit();}};return r;};
-  f.services.uiWorkspace.startSession();f.controller.sync();
+  f.controller.newSession();
   const blank=f.controller.snapshot().active;assert.equal(f.list.value.byId[blank].blank,true);
   f.controller.open('a');
   // Several unrelated notifications must not churn a retain/release cycle for the blank session.
