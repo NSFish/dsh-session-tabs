@@ -77,6 +77,8 @@ The proxy's own size rule was narrowed to `>svg` so the 16px svg inside a 15px w
 
 ## Fork: deleting the current session (0.1.7-fork.8)
 
+> Superseded by the blank-draft and neighbour-handoff work: deleting the current session no longer mints a blank. The active tab is held for a short confirmation window, then the selection moves to its right neighbour (left when there is none); a sole tab leaves the strip empty without closing the window. The fork.8 measurements below are historical.
+
 Deleting the session on screen goes through `dsh-session-manager`, which calls `uiWorkspace.clearMain()` after a successful delete. That drops the `mainView` retention, so `current(list)` returns `null` while the host still renders an empty 新会话 page. The strip had two problems at once: `sync` bailed out because there was no current session, and `lastMain` still pointed at the deleted id — so the row neither added nor pruned anything, and closing/arrow-key logic kept targeting a session that no longer existed.
 
 Both are fixed in `sync`:

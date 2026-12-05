@@ -24,6 +24,7 @@ function fixture(opts={}){
   const list=new Observable({phase:opts.phase||'ready',ids:['a','b','c'],byId:{a:{id:'a',displayTitle:'A',blank:false,running:false,retainedBy:{mainView:1}},b:{id:'b',displayTitle:'B',blank:false,running:false,retainedBy:{}},c:{id:'c',displayTitle:'C',blank:false,running:false,retainedBy:{}}}});
   const status=new Observable(new Map()),workspaces=new Observable({items:[],archivedSessionIds:[]}),panel=new Observable({activePanelId:null});
   const calls=[],refs=[],values=new Map();if(opts.raw)values.set(plugin.storageKey,opts.raw);
+  if(opts.trace)values.set(plugin.traceKey,JSON.stringify({version:1,events:opts.trace}));
   if(opts.prefs)values.set('dsh-session-tabs.prefs.v1',JSON.stringify({version:1,...opts.prefs}));
   const storage={getItem:k=>values.get(k)||null,setItem:(k,v)=>{values.set(k,v);}};
   const services={sessions:{list,retain(id,options){
@@ -36,7 +37,7 @@ function fixture(opts={}){
   }};
   // The service guard rejects undeclared injection, unlike a permissive plain ctx.
   const ctx=new Proxy({}, {get(_,key){if(key==='get')return name=>services[name];assert.ok(plugin.inject.includes(key),'undeclared service '+String(key));return services[key];}});
-  const controller=plugin.createController(ctx,{storage,lang:()=>opts.lang||'en'});
+  const controller=plugin.createController(ctx,{storage,lang:()=>opts.lang||'en',handoffDelay:opts.handoffDelay});
   return {plugin,ctx,services,controller,list,status,workspaces,panel,calls,refs,storage,values,window:win};
 }
 test('published module shape, lazy import, declared services and metadata',()=>{
@@ -85,7 +86,64 @@ test('pending interaction outranks running and closing preserves its ownership',
 });
 test('close active selects a neighbour; final close creates a blank without readding the old tab',()=>{
   const f=fixture();f.controller.open('b');f.controller.close('b');assert.equal(f.controller.snapshot().active,'a');
-  f.controller.close('a');assert.ok(f.controller.snapshot().active.startsWith('new'));assert.equal(f.controller.snapshot().ids.includes('a'),false);f.controller.dispose();
+  f.controller.close('a');
+  // The browser fallback still asks the host for a replacement draft, but a blank draft never
+  // becomes a tab on its own. The strip is empty and nothing is selected until the reader acts.
+  assert.equal(f.calls.some(c=>c[0]==='new'),true,'the fallback asks for a replacement');
+  assert.equal(f.controller.snapshot().active,null);assert.deepEqual(plain(f.controller.snapshot().ids),[]);
+  assert.equal(f.controller.snapshot().ids.includes('a'),false);f.controller.dispose();
+});
+test('closing the active tab is not undone by a stale mainView during the switch',async()=>{
+  // Reproduces the user-visible race: closing active tab c asks the host to open b, but the host
+  // publishes retainedBy.mainView one task later. In that window current(list) still reads c;
+  // sync() must not re-adopt the id that close() just suppressed and removed.
+  const f=fixture({raw:'{"version":1,"enabled":true,"ids":["a","b","c"],"active":"c"}'});
+  f.services.uiWorkspace.openSession=id=>{
+    f.calls.push(['open',id]);
+    setTimeout(()=>{
+      Object.values(f.list.value.byId).forEach(row=>delete row.retainedBy.mainView);
+      f.list.value.byId[id].retainedBy.mainView=1;
+      f.list.emit();
+    },0);
+  };
+  assert.deepEqual(plain(f.controller.snapshot().ids),['a','b','c']);
+  assert.equal(f.controller.snapshot().active,'c');
+  f.controller.close('c');
+  // First click removes c and starts the switch. The stale mainView notification arrives next.
+  assert.deepEqual(plain(f.controller.snapshot().ids),['a','b'],'c must be removed on the close click');
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const s=f.controller.snapshot();
+  assert.deepEqual(plain(s.ids),['a','b'],'the stale mainView must not re-adopt the closing tab');
+  assert.equal(s.active,'b','selection settles on the neighbour');
+  f.controller.dispose();
+});
+test('diagnostics records who enrolled each tab without changing behaviour',()=>{
+  const f=fixture();
+  f.controller.open('b');
+  const d=f.controller.diagnostics();
+  assert.ok(d.adoptions.some(x=>x.id==='b'&&x.source==='open'));
+  assert.deepEqual(plain(d.ids),['a','b']);
+  assert.equal(d.active,'b');
+  // Read-only: the returned copy cannot be used to mutate internal state.
+  d.adoptions.push({fake:true});d.ids.push('fake');d.adoptions[0].ids.push('nested-fake');
+  assert.deepEqual(plain(f.controller.diagnostics().ids),['a','b']);
+  assert.equal(f.controller.diagnostics().adoptions[0].ids.includes('nested-fake'),false,'nested event data is copied too');
+  f.controller.dispose();
+});
+test('adoption trace is persisted for after-the-fact diagnosis',()=>{
+  const f=fixture();f.controller.open('b');
+  const saved=JSON.parse(f.values.get(f.plugin.traceKey));
+  const event=saved.events.find(x=>x.type==='adopt'&&x.id==='b'&&x.source==='open');
+  assert.ok(event,'the enrolment must be readable from storage');
+  assert.equal(event.blank,false);assert.equal(event.hasRow,true);assert.equal(event.title,'B');assert.equal(event.mainView,'a');
+  assert.ok(event.ids.includes('b'));assert.equal(saved.events.some(x=>x.type==='boot'),true);
+  // A later controller (reload/restart) keeps the previous events instead of overwriting them.
+  const g=fixture({trace:saved.events});
+  const d=g.controller.diagnostics();
+  assert.ok(d.adoptions.some(x=>x.id==='b'&&x.source==='open'&&x.type==='adopt'));
+  assert.ok(d.adoptions.some(x=>x.type==='boot'));
+  assert.equal(d.traceKey,f.plugin.traceKey);
+  f.controller.dispose();g.controller.dispose();
 });
 test('closing the last blank tab leaves an empty strip; the host draft earns no tab',()=>{
   const f=fixture();f.list.value.byId.a.blank=true;f.controller.close('a');
@@ -117,6 +175,87 @@ test('new command reopens a closed blank even when native startSession reuses it
   f.services.uiWorkspace.startSession=()=>{};
   f.controller.close('a');assert.deepEqual(plain(f.controller.snapshot().ids),['a'],'a reused blank keeps its tab');
   f.controller.newSession();assert.deepEqual(plain(f.controller.snapshot().ids),['a']);assert.equal(f.controller.snapshot().active,'a');f.controller.dispose();
+});
+test('a running/pending blank main view is never enrolled',()=>{
+  const f=fixture({raw:'{"version":1,"enabled":true,"ids":["a"],"active":"a"}'});
+  Object.values(f.list.value.byId).forEach(row=>delete row.retainedBy.mainView);
+  f.list.value.byId.d={id:'d',displayTitle:'',blank:true,running:true,retainedBy:{mainView:1}};
+  f.status.value.set('d',{running:true,pendingInteraction:{key:'approval-d'}});
+  f.list.emit();
+  const s=f.controller.snapshot();
+  assert.deepEqual(plain(s.ids),['a'],'an unrequested host draft must not earn a tab');
+  assert.equal(s.active,null,'a tab-less draft is not a selection');
+  f.controller.dispose();
+});
+test('persisted blank IDs are dropped on the first ready projection',()=>{
+  const f=fixture({phase:'pending',raw:'{"version":1,"ids":["a","draft"],"active":"a"}'});
+  Object.values(f.list.value.byId).forEach(row=>delete row.retainedBy.mainView);
+  f.list.value.byId.draft={id:'draft',displayTitle:'',blank:true,retainedBy:{mainView:1}};
+  f.list.value.phase='ready';f.list.emit();
+  const s=f.controller.snapshot();
+  assert.deepEqual(plain(s.ids),['a'],'a blank restored from storage cannot become a tab');
+  assert.equal(s.active,'a','the saved real tab is restored, not the pruned draft');
+  f.controller.dispose();
+});
+test('blank tabs are session-only and never persisted',()=>{
+  const f=fixture({raw:'{"version":1,"enabled":true,"ids":["a"],"active":"a"}'});
+  f.controller.newSession();
+  const blank=f.controller.snapshot().active;
+  assert.ok(blank&&blank.startsWith('new'));assert.equal(f.controller.snapshot().ids.includes(blank),true);
+  f.controller.dispose();
+  const saved=JSON.parse(f.values.get('dsh-session-tabs.v1'));
+  assert.deepEqual(saved.ids,['a'],'only real sessions may reach storage');
+  assert.equal(saved.active,null,'a blank tab cannot be the restored selection');
+});
+test('external storage merges cannot re-enroll a known blank row',()=>{
+  const f=fixture({raw:'{"version":1,"ids":["a"],"active":"a"}'});
+  f.list.value.byId.d={id:'d',displayTitle:'',blank:true,retainedBy:{}};
+  f.controller.external(JSON.stringify({version:1,ids:['a','d'],active:'a'}));
+  assert.deepEqual(plain(f.controller.snapshot().ids),['a']);
+  f.controller.dispose();
+});
+test('newSession leaves no tab when navigation fails',async()=>{
+  const f=fixture();f.workspaces.value.items=[{workspaceId:'ws',path:'/x',sessionIds:['a']}];
+  f.services.sessions.create=()=>Promise.resolve('fresh');
+  f.services.uiWorkspace.openSession=()=>{throw new Error('navigation failure');};
+  f.controller.newSession();await new Promise(r=>setTimeout(r,0));
+  assert.equal(f.controller.snapshot().ids.includes('fresh'),false,'a failed switch must not strand a tab');
+  assert.equal(f.controller.snapshot().active,'a');
+  f.controller.dispose();
+});
+test('newSession can navigate an id the list projection has not published yet',async()=>{
+  const f=fixture();f.workspaces.value.items=[{workspaceId:'ws',path:'/x',sessionIds:['a']}];
+  f.services.sessions.create=()=>Promise.resolve('fresh');
+  f.services.uiWorkspace.openSession=id=>{
+    f.calls.push(['open',id]);
+    Object.values(f.list.value.byId).forEach(row=>delete row.retainedBy.mainView);
+    f.list.value.byId[id]={id,displayTitle:'',blank:true,retainedBy:{mainView:1}};
+    f.list.emit();
+  };
+  f.controller.newSession();await new Promise(r=>setTimeout(r,0));
+  const s=f.controller.snapshot();
+  assert.equal(s.ids.includes('fresh'),true,'the host can switch by id before the row is listed');
+  assert.equal(s.active,'fresh');f.controller.dispose();
+});
+test('newSession holds its tab while the list projection catches up',async()=>{
+  const f=fixture();f.workspaces.value.items=[{workspaceId:'ws',path:'/x',sessionIds:['a']}];
+  f.services.sessions.create=()=>Promise.resolve('fresh');
+  f.services.uiWorkspace.openSession=id=>{
+    f.calls.push(['open',id]);
+    setTimeout(()=>{
+      Object.values(f.list.value.byId).forEach(row=>delete row.retainedBy.mainView);
+      f.list.value.byId[id]={id,displayTitle:'',blank:true,retainedBy:{mainView:1}};
+      f.list.emit();
+    },5);
+  };
+  f.controller.newSession();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(f.controller.snapshot().ids.includes('fresh'),true,'the explicit + tab must survive the projection gap');
+  await new Promise(resolve=>setTimeout(resolve,20));
+  const s=f.controller.snapshot();
+  assert.equal(s.ids.includes('fresh'),true);
+  assert.equal(s.active,'fresh');
+  f.controller.dispose();
 });
 test('+ twice creates two separate blank tabs, like repeated Ctrl+T',async()=>{
   const f=fixture();
@@ -162,6 +301,19 @@ test('undo-close keeps a tab at its leftmost slot, skips deleted tabs and manual
   f.controller.close('a');delete f.list.value.byId.a;assert.equal(f.controller.reopen(),false,'a deleted session must not come back as a phantom tab');
   assert.deepEqual(plain(f.controller.snapshot().ids),['c','b']);f.controller.dispose();
 });
+test('undo-close selects a tab the reopened window is already showing',()=>{
+  const f=fixture({raw:'{"version":1,"ids":["b"],"active":"b"}'});
+  f.services.shortcuts={closeWindow(){return Promise.resolve();}};f.window.dshDesktop={keyboard:{}};
+  delete f.list.value.byId.a;f.list.emit();assert.deepEqual(plain(f.controller.snapshot().ids),['b']);
+  f.controller.close('b');assert.deepEqual(plain(f.controller.snapshot().ids),[]);
+  // Reopening the window leaves the closed session as the main view; openSession is a no-op and
+  // publishes nothing, so the undo has to clear `suppressed` and sync on its own.
+  f.services.uiWorkspace.openSession=id=>{f.calls.push(['open',id]);};
+  assert.equal(f.controller.reopen(),true);
+  assert.deepEqual(plain(f.controller.snapshot().ids),['b']);
+  assert.equal(f.controller.snapshot().active,'b');
+  f.controller.dispose();
+});
 test('a failed undo leaves the tab in the recently closed stack',()=>{
   const f=fixture();f.controller.open('b');f.controller.close('b');
   const open=f.services.uiWorkspace.openSession;
@@ -172,18 +324,94 @@ test('a failed undo leaves the tab in the recently closed stack',()=>{
   assert.equal(f.controller.reopen(),true);
   assert.deepEqual(plain(f.controller.snapshot().ids),['a','b']);f.controller.dispose();
 });
-test('deleting the session on screen forgets the ghost and never mints a blank',()=>{
+test('deleting the session on screen hands the selection to its neighbour and never mints a blank',async()=>{
   // Deleting the current session makes the host clear the main view (`clearMain`), so nothing
   // holds `mainView` any more and `current(list)` returns null while the host still renders an
-  // empty 新会话 page. The host owns that draft; the strip must not manufacture a session for it —
-  // doing so used to fire on any transient miss during a projection refresh, not just a real delete.
-  const f=fixture({raw:'{"version":1,"ids":["a","b","c"],"active":"a"}'});
+  // empty 新会话 page. The host owns that draft; the strip must not manufacture a session for it.
+  const f=fixture({raw:'{"version":1,"ids":["a","b","c"],"active":"a"}',handoffDelay:0});
   delete f.list.value.byId.a;f.list.emit();
+  // The active tab is held for the (zero-length) confirmation window, then A hands off right.
+  await new Promise(resolve=>setTimeout(resolve,0));
   assert.equal(f.calls.some(c=>c[0]==='new'),false,'no blank session may be created');
-  assert.equal(f.controller.snapshot().active,null,'a deleted session must not stay selected');
+  assert.equal(f.controller.snapshot().active,'b','the right neighbour takes over');
   assert.deepEqual(plain(f.controller.snapshot().ids),['b','c'],'only the remaining tabs survive');
-  // One ghost is forgotten once, even though the synchronous list publish re-enters sync.
   assert.equal(f.calls.filter(c=>c[0]==='new').length,0);
+  f.controller.dispose();
+});
+test('a handoff removes the tab even when navigation publishes no list event',async()=>{
+  const f=fixture({raw:'{"version":1,"ids":["a","b","c"],"active":"a"}',handoffDelay:0});
+  // Real host navigation normally emits a list publish; a no-op publish must not leave the
+  // strip holding a dead tab or a dead `active` id.
+  f.services.uiWorkspace.openSession=id=>{f.calls.push(['open',id]);};
+  delete f.list.value.byId.a;f.list.emit();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const s=f.controller.snapshot();
+  assert.deepEqual(plain(s.ids),['b','c']);
+  assert.equal(s.active,null,'the dead id must not remain selected');
+  assert.equal(f.calls.some(c=>c[0]==='open'&&c[1]==='b'),true,'the right neighbour is still navigated');
+  f.controller.dispose();
+});
+test('deleting the last active tab falls back to the left neighbour',async()=>{
+  const f=fixture({raw:'{"version":1,"ids":["a","b","c"],"active":"c"}',handoffDelay:0});
+  delete f.list.value.byId.c;f.list.emit();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.deepEqual(plain(f.controller.snapshot().ids),['a','b']);
+  assert.equal(f.controller.snapshot().active,'b');
+  f.controller.dispose();
+});
+test('deleting the only tab leaves an empty strip without closing or minting',async()=>{
+  const f=fixture({raw:'{"version":1,"ids":["a"],"active":"a"}',handoffDelay:0});
+  let closed=0;f.services.shortcuts={closeWindow(){closed++;return Promise.resolve();}};f.window.dshDesktop={keyboard:{}};
+  delete f.list.value.byId.a;f.list.emit();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const s=f.controller.snapshot();
+  assert.deepEqual(plain(s.ids),[]);assert.equal(s.active,null);
+  assert.equal(closed,0,'deleting a session is not closing its window');
+  assert.equal(f.calls.some(c=>c[0]==='new'),false,'no replacement blank');
+  f.controller.dispose();
+});
+test('archiving the active session hands off and does not leave a ghost selected',async()=>{
+  const f=fixture({raw:'{"version":1,"ids":["a","b","c"],"active":"b"}',handoffDelay:0});
+  f.workspaces.value.archivedSessionIds=['b'];f.workspaces.emit();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const s=f.controller.snapshot();
+  assert.deepEqual(plain(s.ids),['a','c']);
+  assert.equal(s.active,'c');
+  f.controller.dispose();
+});
+test('a transient projection miss is held instead of costing the tab',async()=>{
+  const f=fixture({raw:'{"version":1,"ids":["a","b","c"],"active":"b"}',handoffDelay:20});
+  const opensBefore=f.calls.filter(c=>c[0]==='open').length;
+  delete f.list.value.byId.b;f.list.emit();
+  // The row comes back on the next projection, before the confirmation window expires.
+  await new Promise(resolve=>setTimeout(resolve,5));
+  f.list.value.byId.b={id:'b',displayTitle:'B',blank:false,running:false,retainedBy:{mainView:1}};
+  f.list.emit();
+  await new Promise(resolve=>setTimeout(resolve,30));
+  const s=f.controller.snapshot();
+  assert.deepEqual(plain(s.ids),['a','b','c']);
+  assert.equal(s.active,'b');
+  assert.equal(f.calls.filter(c=>c[0]==='open').length,opensBefore,'no neighbour switch for a transient miss');
+  f.controller.dispose();
+});
+test('closing the last tab on desktop does not readd it to the strip',async()=>{
+  const f=fixture({raw:'{"version":1,"ids":["a"],"active":"a"}'});
+  f.services.shortcuts={closeWindow(){return Promise.resolve();}};f.window.dshDesktop={keyboard:{}};
+  f.controller.close('a');
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.deepEqual(plain(f.controller.snapshot().ids),[]);
+  assert.equal(f.controller.snapshot().active,null);
+  f.controller.dispose();
+});
+test('a refused window close restores the last tab',async()=>{
+  const f=fixture({raw:'{"version":1,"ids":["a"],"active":"a"}'});
+  f.services.shortcuts={closeWindow(){return Promise.reject(new Error('refused'));}};f.window.dshDesktop={keyboard:{}};
+  f.controller.close('a');
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.deepEqual(plain(f.controller.snapshot().ids),['a']);
+  assert.equal(f.controller.snapshot().active,'a');
+  assert.equal(f.controller.snapshot().notice,f.controller.words().failed);
+  assert.ok(f.controller.diagnostics().adoptions.some(x=>x.source==='closeWindow:restore'),'the restore is in the trace');
   f.controller.dispose();
 });
 test('archived session is not navigated; host deletion and archive prune tabs',()=>{
